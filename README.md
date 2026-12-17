@@ -1,52 +1,95 @@
-# YouTube Data Analysis ETL Using AWS (S3, Glue, Lambda, Athena, Cloudwatch, QuickSight) 
+# AWS Data Engineering Project: YouTube trending data ETL with S3, Glue, Lambda, Athena and QuickSight
 
-This project creates a scalable data pipeline to analyze YouTube data from Kaggle using AWS services. It processes raw JSON and CSV files into cleansed, partitioned datasets, integrates them with ETL workflows, and catalogs data for querying. Final insights are visualized in QuickSight dashboards.
+**A serverless AWS data pipeline for the Kaggle "Trending YouTube Video Statistics" dataset. Raw CSV and JSON land in S3, a Lambda function and Glue ETL jobs clean them into partitioned Parquet, a second Glue job joins them into an analytics table, Athena queries it, and QuickSight shows which categories and regions win.**
 
-## Dataset Description (Trending YouTube Video Statistics)
-The Youtube Kaggle dataset contains raw JSON and CSV files with details about trending YouTube videos by region and category. It provides insights into video popularity, user engagement, and regional content trends, making it valuable for:
-•	Identifying popular categories and regions for targeted content creation.
-•	Analyzing audience engagement metrics like likes, dislikes, and comments.
-•	Tracking video performance trends over time.
+![Architecture](Youtube_Analysis_Architecture_Digaram.drawio.png)
 
-**Dataset Link:** https://www.kaggle.com/datasets/datasnaek/youtube-new
+---
 
-## Business Problem
-This project addresses the following business questions:
-1. What types of content perform best in specific regions?
-2. Which video categories generate the highest engagement?
-3. How does audience interaction (likes, dislikes, comments) correlate with views?
-4. What keywords or topics drive video popularity?
+## What this project does
 
-## AWS Services Used
-- **AWS S3**: Data storage for raw, cleansed, and final datasets.
-- **AWS Glue**: ETL processes and data cataloging.
-- **AWS Lambda**: JSON data processing and array expansion.
-- **Amazon Athena**: Data querying and analysis.
-- **Amazon QuickSight**: Visualization and dashboard creation.
-- **AWS CloudWatch**: Monitoring logs for Glue and Lambda.
-- **IAM Roles**: Secure access control for AWS services.
+Business questions: which content performs best in which region, which categories get the most engagement, and how likes, dislikes and comments relate to views.
 
-## Architecture Diagram
+1. **Ingest:** `Amazon_S3_CLI_copy_commands.sh` uploads the JSON category files to `raw_statistics_reference_data/` and each region's CSV to `raw_statistics/region=<xx>/` (Hive-style partitions) in the raw bucket.
+2. **Catalog:** a Glue crawler catalogs the raw data into database `de_youtube_raw`, and Athena explores it.
+3. **JSON → Parquet (Lambda):** `lambda_function.py.py` is triggered by S3 uploads, flattens the `items` array with `pandas.json_normalize`, and writes Parquet to the cleansed bucket via AWS Data Wrangler, registering the Glue table.
+4. **CSV → Parquet (Glue):** `Glue_Job_csv_raw_to_cleaned_version.py.py` reads `raw_statistics` (push-down predicate on regions `ca`, `gb`, `us`), applies the schema mapping, drops null fields and writes Parquet partitioned by region.
+5. **Join (Glue):** `Glue_ETL_Job_parquet_cleaned_to_analytics_version.py.py` joins statistics and reference data on `category_id = id`, runs a Glue Data Quality ruleset, and writes the analytics table.
+6. **Analyse:** Athena on the analytics table and a QuickSight dashboard. CloudWatch keeps the Lambda and Glue logs.
 
-![Architecture Diagram](https://github.com/deept-agl/Youtube-data-ETL-Analysis-using-AWS/blob/main/Youtube_Analysis_Architecture_Digaram.drawio.png)
+## Architecture
 
-## Steps Implemented
+```mermaid
+flowchart TB
+    K["Kaggle CSV + JSON<br/>10 regions"] -->|aws s3 cp| RAW[("S3 raw<br/>raw_statistics/region=xx<br/>raw_statistics_reference_data")]
+    RAW --> CR["Glue crawler<br/>de_youtube_raw"]
+    RAW -->|S3 trigger| L["Lambda<br/>JSON → Parquet<br/>(awswrangler)"]
+    RAW --> G1["Glue job<br/>CSV → Parquet by region"]
+    L --> CL[("S3 cleansed<br/>de_youtube_cleansed")]
+    G1 --> CL
+    CL --> G2["Glue job<br/>join category_id = id<br/>+ data quality"]
+    G2 --> AN[("S3 analytics")]
+    AN --> ATH["Athena"] --> QS["QuickSight dashboard"]
+    L & G1 & G2 -.-> CW["CloudWatch logs"]
+```
 
-1. Data Ingestion- Downloaded Kaggle dataset consisting of multiple CSV and JSON files. Bulk uploaded files to the S3 raw bucket using AWS CLI.
+## Prerequisites
 
-2. Data Cataloging- Created a Glue crawler to catalog raw data in S3. Queried raw data using Athena for initial exploration.
+- An AWS account (free tier covers most of it; Glue and QuickSight have small costs) and the AWS CLI configured.
+- The dataset: [Trending YouTube Video Statistics](https://www.kaggle.com/datasets/datasnaek/youtube-new). A copy is also in `Data/` (about 515 MB).
+- IAM roles: one for Lambda (S3 read/write, Glue catalog) and one for Glue (S3 and Glue service role).
 
-3. Data Processing
-- JSON Files:Developed a Lambda function to process raw JSON files. Expanded arrays and stored processed data in the cleansed S3 bucket in Parquet format. Added an S3 trigger to automatically invoke the Lambda function when new files are uploaded.
-- CSV Files: Created a Glue ETL job to process raw CSV files. Stored processed data in the cleansed S3 bucket partitioned by region.
+## Setup and run order
 
-4. Data Integration- Developed a Glue ETL job to join cleansed CSV and JSON files on id and category_id. Stored the integrated dataset in the final analytics S3 bucket in Parquet format. Created a Glue catalog for the final analytics dataset.
+```bash
+git clone https://github.com/deept-agl/Youtube-data-ETL-Analysis-using-AWS.git
+cd Youtube-data-ETL-Analysis-using-AWS/Data
+```
 
-5. Data Visualization-Queried final analytics data using Athena. Connected Athena to Amazon QuickSight to build dashboards and reports.
+| # | Step | What happens |
+|---|---|---|
+| 1 | Create 3 buckets in one region: raw, cleansed and analytics. The scripts use `data-youtube-raw-useast1-devdata`, `data-youtube-cleansed-useast1-devdata` and `data-youtube-analytical-useast1-devdata`; bucket names are global, so pick your own and replace them in every script. | Storage layers. |
+| 2 | Run the commands in `../Amazon_S3_CLI_copy_commands.sh` from the `Data` folder. | Raw files in S3 with `region=` partitions. |
+| 3 | Glue: create databases `de_youtube_raw`, `de_youtube_cleansed`, `de_youtube_analytics`, and a crawler on the raw paths. | Raw tables in the catalog. |
+| 4 | Lambda: create a Python function from `lambda_function.py.py` with the **AWSSDKPandas** layer. Set environment variables `s3_cleansed_layer`, `glue_catalog_db_name`, `glue_catalog_table_name` and `write_data_operation` (`append`). Add an S3 trigger on the reference-data prefix for `.json`. | JSON becomes the cleansed reference table. |
+| 5 | Glue job 1 from `Glue_Job_csv_raw_to_cleaned_version.py.py`. | Cleansed statistics in Parquet, partitioned by region. |
+| 6 | Glue job 2 from `Glue_ETL_Job_parquet_cleaned_to_analytics_version.py.py`. | Joined analytics table. |
+| 7 | Athena queries, then connect QuickSight to Athena and build visuals. | Dashboard. |
 
-## Quicksight Dashboard
+No credentials go in the code: Lambda and Glue use their IAM roles.
 
-![Yotube Analytics Dashboard](https://github.com/deept-agl/Youtube-data-ETL-Analysis-using-AWS/blob/main/Snippets/Youtube_Analytics_Dashboard.png)
+## Expected output
 
+- Cleansed tables you can query in Athena (`SELECT * FROM de_youtube_cleansed.raw_statistics LIMIT 10`).
+- An analytics table with category titles next to views, likes, dislikes and comments per video and region.
+- A QuickSight dashboard like [`Snippets/Youtube_Analytics_Dashboard.png`](Snippets/Youtube_Analytics_Dashboard.png).
 
-   
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| Lambda: `No module named awswrangler` | Add the AWS-managed **AWSSDKPandas** layer for your Python version. |
+| Lambda times out or runs out of memory | Raise the timeout to about 3 minutes and memory to 512 MB or more. |
+| Athena `HIVE_BAD_DATA` on JSON | The raw JSON has nested arrays. Query the cleansed Parquet table instead, which the Lambda flattened. |
+| Glue job 1 only processes 3 regions | That's the `push_down_predicate` (`ca`, `gb`, `us`). Remove or widen it for all regions. |
+| Join returns nothing | `category_id` and `id` types must match. Cast both to `bigint` in the cleansed layer. |
+
+## Cleanup
+
+Delete the QuickSight dataset and dashboard, the Glue jobs, crawler and databases, the Lambda function and its trigger, empty and delete the 3 buckets, and remove the IAM roles.
+
+## What you'll learn
+
+- Raw / cleansed / analytics layers on S3 with Hive-style partitions
+- Event-driven processing with S3 + Lambda
+- Glue crawlers, the Data Catalog and Glue ETL jobs
+- Querying with Athena and visualising with QuickSight
+## More from DeeptiBuilds
+
+I build real Snowflake, data engineering and Gen AI projects every week and share the code here.
+
+[![YouTube](https://img.shields.io/badge/YouTube-@DeeptiBuilds-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://www.youtube.com/@DeeptiBuilds)
+[![LinkedIn](https://img.shields.io/badge/LinkedIn-Deepti%20Agrawal-0A66C2?style=for-the-badge&logo=linkedin&logoColor=white)](https://www.linkedin.com/in/deeptiagrawal29)
+[![Medium](https://img.shields.io/badge/Medium-Articles-000000?style=for-the-badge&logo=medium&logoColor=white)](https://medium.com/@deepti.agl2912)
+
+If this helped, a ⭐ on the repo helps other people find it.
